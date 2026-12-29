@@ -16,7 +16,7 @@
 </section>
 <section class="mixer"><div><div class="topline">MEZCLA</div><h3>CROSS FADER</h3></div><div><div class="info"><span>PLATO A</span><span>PLATO B</span></div><input id="cross" type="range" min="0" max="100" value="50"></div><div><div class="topline">MASTER</div><input id="master" type="range" min="0" max="100" value="80"></div></section>
 <section class="effects"><div><div class="topline">EFECTOS</div><h3>COLOR DE SONIDO</h3></div><label>ECO<input id="echo" type="range" min="0" max="100" value="0"></label><label>FILTRO MASTER<input id="filter" type="range" min="0" max="100" value="0"></label><button id="lights">Luces: activas</button></section>
-<p class="hint">Tus canciones se procesan localmente en el navegador. No se suben a ningún servidor. Para que el audio empiece, pulsa reproducir después de cargar una canción. La separación automática de voz/instrumental y el DJ automático aún no están integrados.</p>
+<p class="hint">Tus canciones se procesan localmente en el navegador. No se suben a ningún servidor. Para que el audio empiece, pulsa reproducir después de cargar una canción. Auto Mix estima BPM y realiza una transición por frase con cambio de graves. La tonalidad Camelot, detección fiable de voces y clasificación de intro/drop/breakdown todavía requieren un motor de análisis musical dedicado.</p>
 </main>
 <script>
 const $=s=>document.getElementById(s);let ctx,master,echo,echoGain,filter;const decks={};
@@ -36,53 +36,94 @@ $("cross").oninput=e=>{audio();const x=e.target.value/100;decks.A.gain&&(decks.A
 $("master").oninput=e=>{audio();master.gain.value=e.target.value/100};$("echo").oninput=e=>{audio();echoGain.gain.value=e.target.value/250};$("filter").oninput=e=>{audio();filter.frequency.value=22000-Number(e.target.value)*210};
 $("lights").onclick=()=>{document.body.classList.toggle('no-lights');$("lights").textContent=document.body.classList.contains('no-lights')?'Luces: apagadas':'Luces: activas'};
 
-let autoRunning=false,autoStartedB=false,autoFrame=0,fadeStart=0;
+let autoRunning=false,autoStartedB=false,autoFrame=0,fadeStart=0,autoPlan=null;
 function estimateBpm(buffer){
- const data=buffer.getChannelData(0), sr=buffer.sampleRate, hop=Math.floor(sr*.1), env=[];
+ const data=buffer.getChannelData(0),sr=buffer.sampleRate,hop=Math.max(1,Math.floor(sr*.1)),env=[];
  for(let i=0;i<data.length;i+=hop){let sum=0,n=Math.min(hop,data.length-i);for(let j=0;j<n;j+=4)sum+=data[i+j]*data[i+j];env.push(Math.sqrt(sum/Math.max(1,Math.ceil(n/4))))}
  let best={score:-1,bpm:0};
- for(let bpm=70;bpm<=180;bpm++){const lag=Math.round(600/(bpm));let score=0,n=0;for(let i=lag;i<env.length;i++){score+=env[i]*env[i-lag];n++}score/=Math.max(1,n);if(score>best.score)best={score,bpm}}
+ for(let bpm=70;bpm<=180;bpm++){const lag=Math.round(600/bpm);let score=0,n=0;for(let i=lag;i<env.length;i++){score+=env[i]*env[i-lag];n++}score/=Math.max(1,n);if(score>best.score)best={score,bpm}}
  return best.bpm;
 }
 function setCross(x){$("cross").value=Math.round(x*100);$("cross").dispatchEvent(new Event("input"))}
 function stopAuto(message="Automix detenido"){autoRunning=false;cancelAnimationFrame(autoFrame);$("autoStatus").textContent=message}
+function ensureDeckGraph(d){
+ audio();
+ if(!d.gain){d.gain=ctx.createGain();d.low=ctx.createBiquadFilter();d.high=ctx.createBiquadFilter();d.low.type="lowshelf";d.low.frequency.value=180;d.high.type="highshelf";d.high.frequency.value=5000;d.low.connect(d.high);d.high.connect(d.gain);d.gain.connect(master)}
+ return d;
+}
+function playDeckB(at=0){
+ const d=decks.B;if(!d.buffer)return;
+ ensureDeckGraph(d);if(d.playing&&d.source){try{d.source.stop()}catch{}}
+ const s=ctx.createBufferSource();s.buffer=d.buffer;s.playbackRate.value=d.rate;s.connect(d.low);s.start(0,at);d.source=s;d.offset=at;d.started=ctx.currentTime;d.playing=true;
+ s.onended=()=>{if(d.source===s){d.playing=false;d.offset=0;d.source=null}}
+}
+function prepareAutoMix(){
+ const a=decks.A,b=decks.B,bpmA=estimateBpm(a.buffer),bpmB=estimateBpm(b.buffer);
+ if(!bpmA||!bpmB)return {bpmA,bpmB,rate:1,quick:true,phrase:8,transition:6,startAt:Math.max(0,a.buffer.duration-8)};
+ const delta=Math.abs(bpmA-bpmB)/bpmA,quick=delta>.08;
+ const rate=bpmA/bpmB,phrase=4*60/bpmA*16;
+ if(quick){
+   const beat=60/bpmA, startAt=Math.max(0,Math.floor((a.buffer.duration-4)/beat)*beat);
+   return {bpmA,bpmB,rate:1,quick:true,phrase:beat*4,transition:6,startAt};
+ }
+ const transition=phrase;
+ const target=Math.max(0,a.buffer.duration-transition);
+ const startAt=Math.max(0,Math.floor(target/phrase)*phrase);
+ return {bpmA,bpmB,rate,quick:false,phrase,transition,startAt};
+}
+function beginAutoTransition(){
+ const b=decks.B,a=decks.A;
+ ensureDeckGraph(a);ensureDeckGraph(b);
+ b.rate=autoPlan.rate;
+ $("tempoB").value=Math.round((b.rate-1)*100);$("tempoValB").textContent=$("tempoB").value+"%";
+ b.low.gain.setTargetAtTime(-12,ctx.currentTime,.01);
+ b.high.gain.setTargetAtTime(-3,ctx.currentTime,.01);
+ $("lowB").value=-12;$("highB").value=-3;
+ b.gain.gain.value=0;
+ playDeckB(0);
+ autoStartedB=true;fadeStart=ctx.currentTime;
+ $("autoStatus").textContent=autoPlan.quick?"Transición rápida por diferencia de tempo":"Mezcla alineada por frases";
+}
 function autoLoop(){
  if(!autoRunning)return;
  const a=decks.A,b=decks.B;
- if(!a.buffer||!b.buffer){stopAuto("Carga una canción en cada plato");return}
- if(!a.playing&&!autoStartedB){stopAuto("Plato A detenido");return}
- const remaining=a.buffer.duration-(a.playing?a.offset+(ctx.currentTime-a.started)*a.rate:a.offset);
- if(!autoStartedB&&remaining<=25){
-   const bpmA=estimateBpm(a.buffer),bpmB=estimateBpm(b.buffer);
-   let rate=1;
-   if(bpmA&&bpmB){rate=bpmA/bpmB;rate=Math.max(.92,Math.min(1.08,rate));}
-   b.rate=rate;$("tempoB").value=Math.round((rate-1)*100);$("tempoValB").textContent=$("tempoB").value+"%";
-   b.offset=0;playDeckB();autoStartedB=true;fadeStart=performance.now();
-   $("autoBpm").textContent=bpmA&&bpmB?("BPM aprox. "+bpmA+" → "+bpmB):"Tempo original";
-   $("autoStatus").textContent="Mezclando…";
- }
+ if(!a.playing&&!autoStartedB){stopAuto("El plato A está detenido");return}
+ const elapsed=a.playing?a.offset+(ctx.currentTime-a.started)*a.rate:a.offset;
+ if(!autoStartedB&&elapsed>=autoPlan.startAt)beginAutoTransition();
  if(autoStartedB){
-   const p=Math.min(1,(performance.now()-fadeStart)/20000);
-   setCross(p);
-   if(p>=1){stopAuto("Mezcla completada");return}
+   const p=Math.min(1,(ctx.currentTime-fadeStart)/autoPlan.transition);
+   const midpoint=p>=.5;
+   if(!autoPlan.quick){
+     if(midpoint){a.low.gain.setTargetAtTime(-12,ctx.currentTime,.15);b.low.gain.setTargetAtTime(0,ctx.currentTime,.15)}
+     b.high.gain.setTargetAtTime(-3+3*p,ctx.currentTime,.2);
+   }
+   const x=p;
+   setCross(x);
+   if(p>=1){
+     try{a.source?.stop()}catch{}a.playing=false;a.source=null;
+     a.offset=0;b.low.gain.setTargetAtTime(0,ctx.currentTime,.1);b.high.gain.setTargetAtTime(0,ctx.currentTime,.1);
+     stopAuto("Transición terminada. Plato B queda al mando.");return;
+   }
  }
  autoFrame=requestAnimationFrame(autoLoop);
-}
-function playDeckB(){
- const d=decks.B;if(!d.buffer)return;
- audio();ctx.resume();
- if(!d.gain){d.gain=ctx.createGain();d.low=ctx.createBiquadFilter();d.high=ctx.createBiquadFilter();d.low.type='lowshelf';d.low.frequency.value=180;d.high.type='highshelf';d.high.frequency.value=5000;d.low.connect(d.high);d.high.connect(d.gain);d.gain.connect(master)}
- if(d.playing&&d.source){try{d.source.stop()}catch{}}
- const s=ctx.createBufferSource();s.buffer=d.buffer;s.playbackRate.value=d.rate;s.connect(d.low);s.start(0,0);d.source=s;d.offset=0;d.started=ctx.currentTime;d.playing=true;s.onended=()=>{if(d.source===s){d.playing=false;d.offset=0;d.source=null}}
 }
 $("autoMix").onclick=()=>{
- if(!decks.A.buffer||!decks.B.buffer){$("autoStatus").textContent="Primero carga dos canciones";return}
- audio();ctx.resume();stopAuto("Preparando mezcla…");autoStartedB=false;setCross(0);
- if(!decks.A.playing){decks.A.offset=0;$("playA").click()}
- autoRunning=true;$("autoStatus").textContent="Reproduciendo A; entrada automática de B en los últimos 25 s";
- autoFrame=requestAnimationFrame(autoLoop);
+ if(!decks.A.buffer||!decks.B.buffer){$("autoStatus").textContent="Carga una canción en cada plato";return}
+ audio();ctx.resume();stopAuto("Analizando BPM y preparando beatgrid…");
+ autoStartedB=false;autoPlan=prepareAutoMix();
+ const a=decks.A;
+ if(!a.playing){a.offset=0;$("playA").click()}
+ ensureDeckGraph(decks.A);ensureDeckGraph(decks.B);
+ setCross(0);
+ $("autoBpm").textContent=autoPlan.bpmA&&autoPlan.bpmB?
+   (autoPlan.bpmA+" BPM → "+autoPlan.bpmB+" BPM · "+(autoPlan.quick?"corte rápido":"sincronización") ):
+   "No se pudo estimar el tempo";
+ $("autoStatus").textContent="Entrada prevista en "+Math.floor(autoPlan.startAt)+" s · frase estimada";
+ autoRunning=true;autoFrame=requestAnimationFrame(autoLoop);
 };
-$("stopAuto").onclick=()=>{stopAuto();if(decks.B.playing){try{decks.B.source?.stop()}catch{}decks.B.playing=false;decks.B.source=null}setCross(.5)};
-
+$("stopAuto").onclick=()=>{
+ stopAuto();for(const id of ["A","B"]){const d=decks[id];if(d.playing&&d.source){try{d.source.stop()}catch{}d.playing=false;d.source=null}}
+ setCross(.5);
+};
 function tick(){for(const id of ["A","B"])decks[id].ui();requestAnimationFrame(tick)}requestAnimationFrame(tick);
 </script></body></html>
